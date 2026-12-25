@@ -12,9 +12,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Notify;
 
 mod pool;
 mod stats;
@@ -49,16 +48,39 @@ thread_local! {
     static TLS_POOLS: UnsafeCell<Option<ThreadLocalPools>> = const { UnsafeCell::new(None) };
 }
 
-#[allow(clippy::type_complexity)]
-static PENDING_PULLS: LazyLock<
-    parking_lot::RwLock<
-        FxHashMap<(Option<Arc<ResolvedUpstream>>, bool), SegQueue<CancellationToken>>,
-    >,
-> = LazyLock::new(|| parking_lot::RwLock::new(FxHashMap::default()));
+/// Key that a request parks on while the corresponding limit is reached.
+///
+/// The first element is the upstream whose local limit blocked the request, or
+/// `None` when the global limit did; the second separates the TCP and Unix
+/// socket pools; the third is the worker thread that owns the pool. Pools are
+/// thread-local, so capacity freed on one thread is only usable there.
+type WaiterKey = (Option<Arc<ResolvedUpstream>>, bool, ThreadId);
 
-/// Fast-path flag for PENDING_PULLS: when zero, no thread is waiting for a
-/// connection and `return_connection_to_pool` can skip the read lock entirely.
-static PENDING_PULL_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Wake handles for requests waiting on pool capacity.
+///
+/// `Notify` stores no permits: `notify_waiters` reaches only the waiters
+/// registered at that instant, and a waiter registers before awaiting. A waiter
+/// dropped mid-wait (timeout, client disconnect) therefore cannot swallow a
+/// wake meant for a live waiter, as a queued cancellation token could.
+static PENDING_WAITERS: LazyLock<parking_lot::RwLock<FxHashMap<WaiterKey, Arc<Notify>>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(FxHashMap::default()));
+
+/// Returns the wake handle for `key`, creating it on first use.
+///
+/// Stale entries are pruned while the map is held for writing: a live waiter
+/// holds a second reference, so a strong count of one means nobody is parked.
+fn waiter_notify(key: &WaiterKey) -> Arc<Notify> {
+    if let Some(notify) = PENDING_WAITERS.read().get(key) {
+        return notify.clone();
+    }
+
+    let mut waiters = PENDING_WAITERS.write();
+    waiters.retain(|_, notify| Arc::strong_count(notify) > 1);
+    waiters
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone()
+}
 
 /// Concrete pool item type used throughout the proxy.
 pub struct PooledConnection {
@@ -107,11 +129,27 @@ impl std::ops::DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     #[inline]
     fn drop(&mut self) {
+        let local_limit_key = self
+            .inner
+            .as_ref()
+            .and_then(|item| item.local_limit_key().cloned());
+        let is_unix = self
+            .inner
+            .as_ref()
+            .and_then(|item| item.key())
+            .is_some_and(|key| key.0.proxy_unix.is_some());
+
         if let Some(key) = self.inner.as_ref().and_then(|k| k.key()) {
             let stored = self.inner.as_ref().is_some_and(|i| i.inner().is_some()); // See what's in `pool.rs`...
             let thread_id = get_tls_thread_id();
             POOL_STATS.record_return(thread_id, &key.0, stored);
         }
+
+        // Drop the item first: its own drop updates the pool accounting. A
+        // returned connection goes through `PoolItem::drop`, which does not
+        // wake waiters, so notify here as well.
+        drop(self.inner.take());
+        wake_pool_waiters(&local_limit_key, is_unix);
     }
 }
 
@@ -258,35 +296,20 @@ impl ConnectionManager {
             false
         };
 
-        // Pool likely under capacity, wait for a connection to become available
-        // Had to wrap in `{ ... }` to prevent subtle `PENDING_PULLS` deadlock,
-        // because the lock was held across async boundary.
-        PENDING_PULL_COUNT.fetch_add(1, Ordering::Relaxed);
-        let cancel_token = {
-            // Fast path: concurrent read lock (multiple threads can access simultaneously)
-            let pending_pulls_key = (
-                at_local_limit.then_some(upstream.clone()),
-                upstream.proxy_unix.is_some(),
-            );
-            let cancel_token = CancellationToken::new();
+        // Pool at capacity: wait for a release on this thread. The waiter is
+        // registered only after the pool check, with no await in between, so a
+        // release cannot slip through unnoticed; registering late also keeps
+        // this task from waking itself when it drops a non-returned slot.
+        let waiter_key = (
+            at_local_limit.then(|| upstream.clone()),
+            upstream.proxy_unix.is_some(),
+            std::thread::current().id(),
+        );
+        let notify = waiter_notify(&waiter_key);
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
 
-            let pending_pulls_read = PENDING_PULLS.read();
-            let queue_opt = pending_pulls_read.get(&pending_pulls_key);
-            if let Some(queue) = queue_opt {
-                queue.push(cancel_token.clone());
-            } else {
-                drop(pending_pulls_read);
-                // Slow path: upgrade to write lock only if the queue doesn't exist yet
-                let mut write_lock = PENDING_PULLS.write();
-                let queue = write_lock.entry(pending_pulls_key).or_default();
-                queue.push(cancel_token.clone());
-            }
-
-            cancel_token
-        };
-
-        // Wait for the connection to be available.
-        cancel_token.cancelled().await;
+        notified.await;
     }
 
     /// Pulls a connection from the pool, waiting if necessary for one to become available.
@@ -574,7 +597,7 @@ pub fn return_connection_to_pool(
         };
 
         // Freed capacity may unblock a waiter regardless of storing.
-        wake_pending_pull(&local_limit_key, is_unix);
+        wake_pool_waiters(&local_limit_key, is_unix);
 
         stored
     });
@@ -613,41 +636,33 @@ pub fn discard_connection_to_pool(
                 .discard_slot_with_local_limit(local_limit_key.as_ref());
         }
 
-        wake_pending_pull(&local_limit_key, is_unix);
+        wake_pool_waiters(&local_limit_key, is_unix);
     });
 
     let thread_id = get_tls_thread_id();
     POOL_STATS.record_return(thread_id, &key.0, false);
 }
 
-/// Wake one waiter for freed pool capacity, if any.
+/// Wake the waiters that a released slot can help.
 ///
-/// Shared by the return and discard paths: both release an outstanding slot.
+/// Shared by the return and discard paths: both release an outstanding slot. A
+/// release frees capacity in the upstream's own (local-limit) budget and in the
+/// global budget, so waiters on both keys are woken. Notifying all of them
+/// keeps a waiter that this release cannot help from being starved by one that
+/// it can.
 #[inline]
-fn wake_pending_pull(local_limit_key: &Option<Arc<ResolvedUpstream>>, is_unix: bool) {
-    // Fast path: if no thread is waiting for a connection, skip the
-    // PENDING_PULLS lock entirely. This avoids RwLock contention on the
-    // hot path when the pool is not exhausted.
-    if PENDING_PULL_COUNT.load(Ordering::Relaxed) > 0 {
-        if let Some(pending_pull) = PENDING_PULLS
-            .read()
-            .get(&(local_limit_key.clone(), is_unix))
-            .and_then(|q| q.pop())
-        {
-            // Cancel any pending pull for this local limit key, if one exists.
-            PENDING_PULL_COUNT.fetch_sub(1, Ordering::Relaxed);
-            pending_pull.cancel();
-        } else if local_limit_key.is_some() {
-            if let Some(pending_pull) = PENDING_PULLS
-                .read()
-                .get(&(None, is_unix))
-                .and_then(|q| q.pop())
-            {
-                // Cancel any pending pull for the global key, if one exists.
-                PENDING_PULL_COUNT.fetch_sub(1, Ordering::Relaxed);
-                pending_pull.cancel();
-            }
+fn wake_pool_waiters(local_limit_key: &Option<Arc<ResolvedUpstream>>, is_unix: bool) {
+    let waiters = PENDING_WAITERS.read();
+
+    let thread_id = std::thread::current().id();
+
+    if let Some(upstream) = local_limit_key {
+        if let Some(notify) = waiters.get(&(Some(upstream.clone()), is_unix, thread_id)) {
+            notify.notify_waiters();
         }
+    }
+    if let Some(notify) = waiters.get(&(None, is_unix, thread_id)) {
+        notify.notify_waiters();
     }
 }
 
@@ -672,8 +687,8 @@ mod tests {
 
     use std::sync::Arc;
 
-    fn obtain_test_connection() -> (PooledConnection, ConnectionManager, Arc<ResolvedUpstream>) {
-        let upstream = Arc::new(crate::types::upstream::ResolvedUpstream {
+    fn test_upstream() -> Arc<ResolvedUpstream> {
+        Arc::new(crate::types::upstream::ResolvedUpstream {
             proxy_to: "http://backend".to_string(),
             connect_to: None,
             proxy_unix: None,
@@ -686,7 +701,11 @@ mod tests {
                 limit: None,
             },
             dns_status: Default::default(),
-        });
+        })
+    }
+
+    fn obtain_test_connection() -> (PooledConnection, ConnectionManager, Arc<ResolvedUpstream>) {
+        let upstream = test_upstream();
         let item = crate::send_request::SendRequestWrapper::empty();
 
         let cm = ConnectionManager::with_global_limit(2);
@@ -749,5 +768,46 @@ mod tests {
 
         // There should be zero idle connections (the connection is discarded earlier)
         assert_eq!(get_stats_snapshot(&up), (0, 0));
+    }
+
+    /// A waiter dropped by its request lifetime (pipeline timeout, client
+    /// disconnect) must not swallow the wake that belongs to a live waiter.
+    #[tokio::test]
+    async fn test_cancelled_waiter_does_not_starve_live_waiter() {
+        let upstream = test_upstream();
+        let cm = ConnectionManager::with_global_limit(1);
+
+        let held = cm
+            .try_pull(upstream.clone(), None, Duration::from_secs(10))
+            .expect("failed to occupy the only pool slot");
+
+        // Park a request, then drop it mid-wait.
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(20),
+            cm.pull(upstream.clone(), None, Duration::from_secs(10)),
+        )
+        .await;
+        assert!(
+            abandoned.is_err(),
+            "the pool accepted a second pull; the test setup is wrong"
+        );
+
+        // A second request must be woken by the release that follows.
+        let mut live = std::pin::pin!(cm.pull(upstream.clone(), None, Duration::from_secs(10)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), live.as_mut())
+                .await
+                .is_err(),
+            "the live waiter returned while the pool was still saturated"
+        );
+
+        drop(held);
+
+        let conn = tokio::time::timeout(Duration::from_secs(5), live.as_mut())
+            .await
+            .expect("live waiter was starved by the abandoned one");
+
+        drop(conn);
+        assert_eq!(get_stats_snapshot(&upstream), (0, 0));
     }
 }
